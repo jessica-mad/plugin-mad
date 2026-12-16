@@ -12,6 +12,7 @@
 return new class($core) implements MAD_Suite_Module {
   private $core; 
   private $opt_key;
+  private $active_posts = null; // caché por petición
   const CPT = 'hic_incentive';
 
   public function __construct($core){
@@ -51,7 +52,9 @@ return new class($core) implements MAD_Suite_Module {
     add_action('wp_ajax_nopriv_madin_get_incentive', [$this,'ajax_incentive']);
 
     // Sincronía de regalos
-    add_action('woocommerce_cart_loaded_from_session', [$this,'sync_rewards']);
+    // Al cargar el carrito solo se reaplica el precio 0 (no modifica el carrito).
+    // Añadir/quitar regalos ocurre únicamente cuando WooCommerce recalcula totales.
+    add_action('woocommerce_cart_loaded_from_session', [$this,'apply_reward_prices']);
     add_action('woocommerce_before_calculate_totals',  [$this,'sync_rewards'], 11);
   }
 
@@ -367,54 +370,75 @@ return new class($core) implements MAD_Suite_Module {
 
   public function ajax_incentive(){
     check_ajax_referer('mad_incentives','nonce');
-    if(function_exists('WC') && WC()->cart){ 
-      WC()->cart->calculate_totals(); 
+    // Solo lectura: esta petición se solapa con los "añadir al carrito". Si guardara
+    // la sesión, podría sobrescribirla con un carrito antiguo y borrar productos.
+    if(function_exists('WC') && WC()->session){
+      remove_action('shutdown', [WC()->session,'save_data'], 20);
     }
     wp_send_json_success(['html'=>$this->incentive_html()]);
   }
 
   /* ===== Lógica incentivos ===== */
-  private function cart_subtotal(){
-    return (function_exists('WC') && WC()->cart) ? (float) WC()->cart->get_displayed_subtotal() : 0.0;
+  private function reward_id($item){
+    $mk='_mad_reward_inc_id';
+    return $item[$mk] ?? ($item['mad_meta'][$mk] ?? null);
   }
 
+  private function is_reached($amount, $min){
+    return $amount + 0.0001 >= $min;
+  }
+
+  // Importe que ve el cliente (mismo criterio de IVA que la tienda), sin regalos.
+  // Usa los totales ya calculados: no recalcula nada.
+  private function cart_subtotal(){
+    if(!function_exists('WC') || !WC()->cart) return 0.0;
+    $cart=WC()->cart;
+    $sub=(float)$cart->get_displayed_subtotal();
+    $incl=$cart->display_prices_including_tax();
+    foreach($cart->get_cart() as $it){
+      if(!$this->reward_id($it)) continue;
+      $sub-=(float)($it['line_subtotal']??0);
+      if($incl) $sub-=(float)($it['line_subtotal_tax']??0);
+    }
+    return max(0.0,$sub);
+  }
+
+  // Mismo importe que cart_subtotal(), pero a partir de precios: se usa antes de
+  // calcular totales, cuando las líneas nuevas aún no tienen subtotal.
   private function cart_base_total_ex_rewards(){
     if(!function_exists('WC') || !WC()->cart) return 0.0;
-    $mk='_mad_reward_inc_id'; 
+    $cart=WC()->cart;
+    $incl=$cart->display_prices_including_tax();
     $t=0.0;
-    foreach(WC()->cart->get_cart() as $key=>$it){
-      $rid=$it[$mk]??($it['mad_meta'][$mk]??null);
-      if($rid) continue;
-      if(isset($it['line_subtotal'])){ 
-        $t+=(float)$it['line_subtotal']; 
-        continue; 
-      }
-      if(isset($it['data'])&&is_object($it['data'])){ 
-        $t += (float)$it['data']->get_price() * (int)($it['quantity']??1); 
-      }
+    foreach($cart->get_cart() as $it){
+      if($this->reward_id($it)) continue;
+      if(empty($it['data']) || !is_object($it['data'])) continue;
+      $args=['qty'=>(float)($it['quantity']??1)];
+      $t+=(float)($incl ? wc_get_price_including_tax($it['data'],$args) : wc_get_price_excluding_tax($it['data'],$args));
     }
     return $t;
   }
 
-  private function q_active(){
-    return new WP_Query([
-      'post_type'=>self::CPT,
-      'post_status'=>'publish',
-      'posts_per_page'=>-1,
-      'orderby'=>['menu_order'=>'ASC','date'=>'ASC'],
-      'no_found_rows'=>true,
-      'meta_query'=>[['key'=>'_active','value'=>'1']]
-    ]);
+  private function active_posts(){
+    if($this->active_posts===null){
+      $q=new WP_Query([
+        'post_type'=>self::CPT,
+        'post_status'=>'publish',
+        'posts_per_page'=>-1,
+        'orderby'=>['menu_order'=>'ASC','date'=>'ASC'],
+        'no_found_rows'=>true,
+        'meta_query'=>[['key'=>'_active','value'=>'1']]
+      ]);
+      $this->active_posts=$q->posts;
+    }
+    return $this->active_posts;
   }
 
   private function pick_current(&$missing=0.0){
     $sub=$this->cart_subtotal(); 
-    $q=$this->q_active(); 
-    if(!$q->have_posts()) return null;
-    
-    foreach($q->posts as $p){
+    foreach($this->active_posts() as $p){
       $min=(float)get_post_meta($p->ID,'_min',true);
-      if($sub < $min){ 
+      if(!$this->is_reached($sub,$min)){ 
         $missing=max(0.0,$min-$sub); 
         return $p; 
       }
@@ -462,6 +486,17 @@ return new class($core) implements MAD_Suite_Module {
     return ob_get_clean();
   }
 
+  // Reaplica el precio 0 a los regalos ya presentes. No añade ni quita nada.
+  public function apply_reward_prices(){
+    if(!function_exists('WC') || !WC()->cart) return;
+    foreach(WC()->cart->get_cart() as $it){
+      $rid=$this->reward_id($it);
+      if($rid && (bool)get_post_meta((int)$rid,'_rfree',true) && isset($it['data']) && is_object($it['data'])){
+        $it['data']->set_price(0);
+      }
+    }
+  }
+
   public function sync_rewards(){
     if(is_admin() && !defined('DOING_AJAX')) return;
     if(!function_exists('WC') || !WC()->cart) return;
@@ -471,18 +506,18 @@ return new class($core) implements MAD_Suite_Module {
     $sync=true;
 
     $base=$this->cart_base_total_ex_rewards();
-    $q=$this->q_active(); 
-    if(!$q->have_posts()){ 
+    $posts=$this->active_posts();
+    if(!$posts){ 
       $sync=false; 
       return; 
     }
 
     // incentivos alcanzados que usan producto
     $reached=[];
-    foreach($q->posts as $p){
+    foreach($posts as $p){
       if(!(bool)get_post_meta($p->ID,'_active',true)) continue;
       $min=(float)get_post_meta($p->ID,'_min',true);
-      if($base+0.0001 < $min) continue;
+      if(!$this->is_reached($base,$min)) continue;
       if(!(bool)get_post_meta($p->ID,'_usep',true)) continue;
       $pid=(int)get_post_meta($p->ID,'_pid',true);
       if($pid<=0) continue;
@@ -505,7 +540,7 @@ return new class($core) implements MAD_Suite_Module {
     $mk='_mad_reward_inc_id'; 
     $found=[];
     foreach(WC()->cart->get_cart() as $key=>$it){
-      $rid=$it[$mk]??($it['mad_meta'][$mk]??null);
+      $rid=$this->reward_id($it);
       if($rid){
         if(!isset($found[$rid])) $found[$rid]=['qty'=>0,'keys'=>[]];
         $found[$rid]['qty']+=(int)($it['quantity']??1);
@@ -536,16 +571,7 @@ return new class($core) implements MAD_Suite_Module {
       }
     }
 
-    if($should && $should['free']){
-      foreach(WC()->cart->get_cart() as $key=>$it){
-        $rid=$it[$mk]??($it['mad_meta'][$mk]??null);
-        if($rid && (int)$rid===(int)$should['inc_id']){
-          if(isset($it['data'])&&is_object($it['data'])){ 
-            $it['data']->set_price(0); 
-          }
-        }
-      }
-    }
+    $this->apply_reward_prices();
 
     $sync=false;
   }

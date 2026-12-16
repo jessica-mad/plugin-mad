@@ -56,6 +56,9 @@
     return wrap;
   }
 
+  // Una sola petición a la vez: si llega otro aviso mientras tanto, se repite al acabar
+  var inFlight = false, pending = false;
+
   // Renderiza el incentivo en el contenedor configurado
   function renderIncentive(){
     log('Iniciando renderIncentive()');
@@ -65,6 +68,12 @@
       return;
     }
     
+    if (inFlight) {
+      pending = true;
+      return;
+    }
+    inFlight = true;
+
     $.post(MAD_Incentives.ajaxUrl, {
       action: 'madin_get_incentive',
       nonce: MAD_Incentives.nonce
@@ -118,6 +127,12 @@
       log('Incentivo insertado correctamente');
     }).fail(function(xhr, status, error){
       log('Error en AJAX:', {xhr: xhr, status: status, error: error});
+    }).always(function(){
+      inFlight = false;
+      if (pending) {
+        pending = false;
+        renderIncentiveDebounced();
+      }
     });
   }
 
@@ -128,8 +143,10 @@
     log('DOM Ready - Inicializando');
     log('Configuración:', window.MAD_Incentives);
     
-    // Pequeño delay para asegurar que WooCommerce esté listo
-    setTimeout(renderIncentive, 300);
+    // Si WooCommerce refresca fragmentos, su evento ya lanza el render: evitamos duplicarlo
+    if (typeof window.wc_cart_fragments_params === 'undefined') {
+      setTimeout(renderIncentive, 300);
+    }
   });
 
   // Reinyectar tras eventos típicos de WooCommerce/AJAX Fragments
@@ -164,10 +181,21 @@
     started = true;
     log('Observer iniciado en:', wrap);
     
-    var observer = new MutationObserver(debounce(function(mutations){
+    var onCartChange = debounce(function(){
       log('Mutación detectada en el carrito');
       renderIncentive();
-    }, 200));
+    }, 200);
+
+    function isOwn(node){ return node.id === 'mad-minicart-incentive'; }
+
+    // Ignora los cambios que provoca este mismo script; si no, entraría en bucle
+    var observer = new MutationObserver(function(mutations){
+      var external = mutations.some(function(m){
+        return [].slice.call(m.addedNodes).concat([].slice.call(m.removedNodes))
+          .some(function(n){ return !isOwn(n); });
+      });
+      if (external) onCartChange();
+    });
     
     observer.observe(wrap, { 
       childList: true, 
